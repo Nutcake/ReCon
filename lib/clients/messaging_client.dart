@@ -45,8 +45,10 @@ class MessagingClient extends ChangeNotifier {
   final Queue<List<dynamic>> _statusUpdateQueue = Queue();
   final Map<String, Map<String, UserStatus>> _userStatuses = {};
   final ValueNotifier<int> sessionsRevision = ValueNotifier(0);
+  final Map<String, Set<(String, String)>> _sessionRefs = {};
   late final AppLifecycleListener _lifecycleListener;
 
+  Timer? _sessionRevisionTimer;
   Friend? selectedFriend;
   Timer? _statusHeartbeat;
   Timer? _unreadSafeguard;
@@ -91,6 +93,7 @@ class MessagingClient extends ChangeNotifier {
       HardwareKeyboard.instance.removeHandler(_onKeyboardKey);
     }
     _goOffline();
+    _sessionRevisionTimer?.cancel();
     sessionsRevision.dispose();
     _lifecycleListener.dispose();
     _statusHeartbeat?.cancel();
@@ -182,6 +185,7 @@ class MessagingClient extends ChangeNotifier {
     _areContactsLoaded = false;
     _contacts.clear();
     _userStatuses.clear();
+    _sessionRefs.clear();
     _knownSessionKeys.clear();
     var count = 0;
     try {
@@ -297,17 +301,20 @@ class MessagingClient extends ChangeNotifier {
 
   void _clearExpired() {
     var changed = false;
-    _userStatuses.forEach((userId, sessions) {
-      final lengthBefore = sessions.length;
-      sessions.removeWhere((_, s) => s.isExpired);
-      if (sessions.length != lengthBefore) {
-        final contact = _contacts[userId];
-        if (contact != null) {
-          _setContactFinalStatus(contact);
-        }
-        changed = true;
+    for (final MapEntry(key: userId, value: statuses) in _userStatuses.entries) {
+      final expired = statuses.entries.where((e) => e.value.isExpired).map((e) => e.key).toList();
+      if (expired.isEmpty) {
+        continue;
       }
-    });
+      for (final userSessionId in expired) {
+        _upsertStatus(userId, userSessionId, null);
+      }
+      final contact = _contacts[userId];
+      if (contact != null) {
+        _setContactFinalStatus(contact);
+      }
+      changed = true;
+    }
     _userStatuses.removeWhere((_, s) => s.isEmpty);
     if (changed) {
       notifyListeners();
@@ -327,13 +334,43 @@ class MessagingClient extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _upsertStatus(String userId, String userSessionId, UserStatus? status) {
+    final key = (userId, userSessionId);
+    final statuses = status == null ? _userStatuses[userId] : _userStatuses.putIfAbsent(userId, () => {});
+    if (statuses == null) return;
+    for (final s in statuses[userSessionId]?.decodedSessions ?? const <Session>[]) {
+      final id = s.id;
+      if (id == null) {
+        continue;
+      }
+      final refs = _sessionRefs[id];
+      if (refs != null && refs.remove(key) && refs.isEmpty) {
+        _sessionRefs.remove(id);
+      }
+    }
+    if (status == null) {
+      statuses.remove(userSessionId);
+      return;
+    }
+    statuses[userSessionId] = status;
+    for (final s in status.decodedSessions) {
+      final id = s.id;
+      if (id != null) {
+        (_sessionRefs[id] ??= {}).add(key);
+      }
+    }
+  }
+
   bool _upsertSession(Session session) {
     final id = session.id;
     if (id == null) return false;
     final existing = _sessionMap[id];
     if (existing != null && !session.lastUpdate.isAfter(existing.lastUpdate)) return false;
     _sessionMap[id] = session;
-    _onSessionChanged(id, session);
+    if (existing == session) {
+      return false;
+    }
+    _onSessionChanged(id, session, isNew: existing == null);
     return true;
   }
 
@@ -343,7 +380,9 @@ class MessagingClient extends ChangeNotifier {
     for (final s in sessions) {
       changed |= _upsertSession(s);
     }
-    if (changed) sessionsRevision.value++;
+    if (changed) {
+      sessionsRevision.value++;
+    }
   }
 
   void _clearExpiredSessions() {
@@ -353,7 +392,9 @@ class MessagingClient extends ChangeNotifier {
       _sessionMap.remove(id);
       _onSessionChanged(id, null);
     }
-    if (expired.isNotEmpty) sessionsRevision.value++;
+    if (expired.isNotEmpty) {
+      _bumpSessionsRevision();
+    }
   }
 
   Future<Friend> addContact(User user) async {
@@ -484,7 +525,7 @@ class MessagingClient extends ChangeNotifier {
       });
   }
 
-  Future<void> _updateContact(Friend friend) async {
+  Future<void> _updateContact(Friend friend, {bool sort = true}) async {
     _contacts[friend.contactUserId] = friend;
     final sIndex = _sortedContactsCache.indexWhere((element) => element.contactUserId == friend.contactUserId);
     if (sIndex == -1) {
@@ -495,7 +536,9 @@ class MessagingClient extends ChangeNotifier {
     if (friend.contactUserId == selectedFriend?.contactUserId) {
       selectedFriend = friend;
     }
-    _sortFriendsCache();
+    if (sort) {
+      _sortFriendsCache();
+    }
   }
 
   bool _applyStatus(UserStatus status) {
@@ -508,12 +551,19 @@ class MessagingClient extends ChangeNotifier {
     final sessions = _userStatuses.putIfAbsent(status.userId, () => {});
     final existing = sessions[status.userSessionId];
     if (existing != null && !status.lastStatusChange.isAfter(existing.lastStatusChange)) return false;
-    sessions[status.userSessionId] = status;
+    _upsertStatus(status.userId, status.userSessionId, status);
     _setContactFinalStatus(contact);
     return true;
   }
 
-  void _setContactFinalStatus(Friend contact) {
+  void _bumpSessionsRevision() {
+    _sessionRevisionTimer ??= Timer(const Duration(milliseconds: 500), () {
+      _sessionRevisionTimer = null;
+      sessionsRevision.value++;
+    });
+  }
+
+  void _setContactFinalStatus(Friend contact, {bool sort = true}) {
     UserStatus? dominant;
     for (final s in _userStatuses[contact.contactUserId]?.values ?? const <UserStatus>[]) {
       if (s.isDominantOver(dominant)) {
@@ -524,7 +574,7 @@ class MessagingClient extends ChangeNotifier {
     if (contact.contactUserId == Friend.resoniteBotId) {
       aggregate = aggregate.copyWith(onlineStatus: OnlineStatus.online);
     }
-    _updateContact(contact.copyWith(userStatus: aggregate));
+    _updateContact(contact.copyWith(userStatus: aggregate), sort: sort);
   }
 
   Future<void> _setupHub() async {
@@ -582,23 +632,45 @@ class MessagingClient extends ChangeNotifier {
     notifyListeners();
   }
 
-  void _onSessionChanged(String sessionId, Session? session) {
+  void _onSessionChanged(String sessionId, Session? session, {bool isNew = false}) {
     final dirty = <String>{};
-    for (final MapEntry(key: userId, value: statuses) in _userStatuses.entries) {
-      for (final userSessionId in statuses.keys.toList()) {
-        final status = statuses[userSessionId]!;
-        final hash = CryptoHelper.idHash(sessionId + status.hashSalt);
-        final index = status.sessions.indexWhere((m) => m.sessionHash == hash);
-        if (index == -1) continue;
-        final decoded = [...status.decodedSessions];
-        decoded[index] = session ?? Session.none().copyWith(accessLevel: status.sessions[index].accessLevel);
-        statuses[userSessionId] = status.copyWith(decodedSessions: decoded);
-        dirty.add(userId);
+    void updateStatus(String userId, String userSessionId, UserStatus status, int index, Session value) {
+      final decoded = [...status.decodedSessions];
+      decoded[index] = value;
+      _upsertStatus(userId, userSessionId, status.copyWith(decodedSessions: decoded));
+      dirty.add(userId);
+    }
+
+    if (isNew && session != null) {
+      for (final MapEntry(key: userId, value: statuses) in _userStatuses.entries.toList()) {
+        for (final MapEntry(key: userSessionId, value: status) in statuses.entries.toList()) {
+          if (!status.decodedSessions.any((s) => s.id == null)) {
+            continue;
+          }
+          final hash = CryptoHelper.idHash(sessionId + status.hashSalt);
+          final index = status.sessions.indexWhere((m) => m.sessionHash == hash);
+          if (index != -1) {
+            updateStatus(userId, userSessionId, status, index, session);
+          }
+        }
+      }
+    } else {
+      for (final (userId, userSessionId) in _sessionRefs[sessionId]?.toList() ?? const <(String, String)>[]) {
+        final status = _userStatuses[userId]?[userSessionId];
+        if (status == null) {
+          continue;
+        }
+        final index = status.decodedSessions.indexWhere((s) => s.id == sessionId);
+        if (index == -1) {
+          continue;
+        }
+        updateStatus(userId, userSessionId, status, index, session ?? Session.none().copyWith(accessLevel: status.sessions[index].accessLevel));
       }
     }
+
     for (final userId in dirty) {
       final contact = _contacts[userId];
-      if (contact != null) _setContactFinalStatus(contact);
+      if (contact != null) _setContactFinalStatus(contact, sort: false);
     }
     if (dirty.isNotEmpty) notifyListeners();
   }
@@ -625,22 +697,16 @@ class MessagingClient extends ChangeNotifier {
   }
 
   void _onReceiveSessionUpdate(List args) {
-    final sessionUpdate = args[0];
-    final session = Session.fromMap(sessionUpdate);
-    if (session.id == null) {
-      return;
-    }
-    if (_upsertSession(session)) {
-      sessionsRevision.value++;
-      notifyListeners();
-    }
+    final session = Session.fromMap(args[0]);
+    if (session.id == null) return;
+    if (_upsertSession(session)) _bumpSessionsRevision();
   }
 
   void _onRemoveSession(List args) {
     final sessionId = args[0] as String;
     _sessionMap.remove(sessionId);
     _onSessionChanged(sessionId, null);
-    sessionsRevision.value++;
+    _bumpSessionsRevision();
     notifyListeners();
   }
 }
