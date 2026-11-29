@@ -21,7 +21,7 @@ class SessionMetadata {
       sessionHash: map["sessionHash"],
       accessLevel: SessionAccessLevel.fromName(map["accessLevel"]),
       sessionHidden: map["sessionHidden"],
-      isHost: map["ishost"],
+      isHost: map["isHost"],
       broadcastKey: map["broadcastKey"],
     );
   }
