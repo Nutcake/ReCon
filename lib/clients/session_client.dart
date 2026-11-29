@@ -1,6 +1,5 @@
 import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
-import 'package:recon/apis/session_api.dart';
 import 'package:recon/clients/api_client.dart';
 import 'package:recon/clients/messaging_client.dart';
 import 'package:recon/clients/settings_client.dart';

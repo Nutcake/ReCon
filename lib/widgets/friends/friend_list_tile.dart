@@ -6,6 +6,8 @@ import 'package:provider/provider.dart';
 import 'package:recon/auxiliary.dart';
 import 'package:recon/clients/messaging_client.dart';
 import 'package:recon/models/message.dart';
+import 'package:recon/models/session.dart';
+import 'package:recon/models/session_metadata.dart';
 import 'package:recon/models/users/friend.dart';
 import 'package:recon/models/users/online_status.dart';
 import 'package:recon/widgets/formatted_text.dart';
@@ -24,7 +26,15 @@ class FriendListTile extends StatelessWidget {
     final imageUri = Aux.resdbToHttp(friend.userProfile.iconUrl);
     final theme = Theme.of(context);
     final mClient = Provider.of<MessagingClient>(context, listen: false);
-    final currentSession = friend.userStatus.currentSessionIndex == -1 ? null : friend.userStatus.decodedSessions.elementAtOrNull(friend.userStatus.currentSessionIndex);
+    final Session? currentSession;
+    final SessionMetadata? sessionMetadata;
+    if (friend.userStatus.currentSessionIndex != -1) {
+      currentSession = friend.userStatus.decodedSessions.elementAtOrNull(friend.userStatus.currentSessionIndex);
+      sessionMetadata = friend.userStatus.sessions.elementAtOrNull(friend.userStatus.currentSessionIndex);
+    } else {
+      currentSession = null;
+      sessionMetadata = null;
+    }
     return ListTile(
       leading: GenericAvatar(
         imageUri: imageUri,
@@ -72,6 +82,7 @@ class FriendListTile extends StatelessWidget {
               else
                 Expanded(
                   child: Text(
+                    (sessionMetadata?.sessionHidden ?? false) ? "contacts.inHiddenWorld".tr() :
                     'contacts.inWorldNoDetails'.tr(args: ['contacts.status.${friend.userStatus.onlineStatus.name}'.tr(), 'sessions.accessLevel.${currentSession.accessLevel.name}'.tr()]),
                     overflow: TextOverflow.ellipsis,
                     maxLines: 1,
