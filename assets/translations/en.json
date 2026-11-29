@@ -53,6 +53,7 @@
 		"headlessHost": "Headless Host",
 		"inWorld": "{} in ",
 		"inWorldNoDetails": "{} in {} World",
+		"inHiddenWorld": "In Hidden World",
 		"onVersion": "{} on version {}",
 		"bot": "Bot"
 	},
